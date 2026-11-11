@@ -1,0 +1,11 @@
+# STM32CubeIDE build outputs
+**/Debug/
+**/Release/
+
+# Eclipse workspace files
+.metadata/
+
+# Temporary files
+*.log
+*.tmp
+*.bak
