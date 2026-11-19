@@ -19,6 +19,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <string.h>
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -40,14 +41,12 @@ TIM_HandleTypeDef htim3;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-
-
-/* Encoder RPM measurement */
 volatile float motor_rpm = 0.0f;
-
 uint16_t prev_encoder_count = 0;
 uint32_t prev_sample_time = 0;
 
+
+/* Encoder RPM measurement */
 
 /* USER CODE END PV */
 
@@ -113,52 +112,111 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+
   while (1)
   {
-    /* USER CODE END WHILE */
+      /* USER CODE END WHILE */
 
-    /* USER CODE BEGIN 3 */
-    static const uint32_t pwm_values[] = {0U, 250U, 500U, 750U, 1000U};
-    static const char * const messages[] = {
-      "PWM: 0%\r\n",
-      "PWM: 25%\r\n",
-      "PWM: 50%\r\n",
-      "PWM: 75%\r\n",
-      "PWM: 100%\r\n"
-    };
+	  /* USER CODE BEGIN 3 */
 
-    for (uint32_t i = 0U; i < 5U; ++i)
-    {
-      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, pwm_values[i]);
-      const char *message = messages[i];
-      HAL_UART_Transmit(&huart2, (const uint8_t *)message,
-                        (uint16_t)strlen(message), HAL_MAX_DELAY);
-      HAL_Delay(5000U);
-    }
+	  static const uint32_t pwm_values[] =
+	      {0U, 250U, 500U, 750U, 1000U};
+
+	  static const char * const messages[] = {
+	      "PWM: 0%\r\n",
+	      "PWM: 25%\r\n",
+	      "PWM: 50%\r\n",
+	      "PWM: 75%\r\n",
+	      "PWM: 100%\r\n"
+	  };
+
+	  for (uint32_t i = 0U; i < 5U; ++i)
+	  {
+	      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, pwm_values[i]);
+
+	      const char *message = messages[i];
+
+	      HAL_UART_Transmit(&huart2,
+	          (const uint8_t *)message,
+	          (uint16_t)strlen(message),
+	          HAL_MAX_DELAY);
+
+	      uint32_t pwm_start = HAL_GetTick();
+
+	      prev_sample_time = pwm_start;
+	      prev_encoder_count =
+	          (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
+
+	      int32_t total_delta = 0;
+
+	      // Accumulate encoder counts every 100 ms
+	      while (HAL_GetTick() - pwm_start < 5000U)
+	      {
+	          uint32_t current_time = HAL_GetTick();
+
+	          if (current_time - prev_sample_time >= 100U)
+	          {
+	              uint16_t current_count =
+	                  (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
+
+	              int16_t step_delta =
+	                  (int16_t)(uint16_t)
+	                  (current_count - prev_encoder_count);
+
+	              total_delta += step_delta;
+
+	              prev_encoder_count = current_count;
+	              prev_sample_time = current_time;
+	          }
+
+	          HAL_Delay(1U);
+	      }
+
+	      // Include remaining encoder counts
+	      uint16_t current_count =
+	          (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
+
+	      int16_t final_delta =
+	          (int16_t)(uint16_t)
+	          (current_count - prev_encoder_count);
+
+	      total_delta += final_delta;
+
+	      // Calculate average RPM over 5 seconds
+	      uint32_t elapsed_time = HAL_GetTick() - pwm_start;
+
+	      int32_t abs_delta =
+	          (total_delta >= 0) ? total_delta : -total_delta;
+
+	      if (elapsed_time > 0U)
+	      {
+	          motor_rpm =
+	              ((float)abs_delta * 60000.0f) /
+	              (700.0f * (float)elapsed_time);
+	      }
+
+	      // Print RPM with one decimal place
+	      int rpm10 = (int)(motor_rpm * 10.0f + 0.5f);
+
+	      char msg[100];
+
+	      int len = snprintf(msg, sizeof(msg),
+	          "Count: %u, Delta(5s): %ld, RPM: %d.%d\r\n",
+	          (unsigned int)current_count,
+	          (long)total_delta,
+	          rpm10 / 10,
+	          rpm10 % 10);
+
+	      if (len > 0 && len < (int)sizeof(msg))
+	      {
+	          HAL_UART_Transmit(&huart2,
+	              (uint8_t *)msg, (uint16_t)len, 100);
+	      }
+	  }
+
+	  /* USER CODE END 3 */
+
   }
-
-
-
-  uint32_t current_time = HAL_GetTick();
-
-  if (current_time - prev_sample_time >= 100U)
-  {
-      uint32_t elapsed_time = current_time - prev_sample_time;
-
-      uint16_t current_count =
-          (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-
-      int16_t delta_count =
-          (int16_t)(uint16_t)(current_count - prev_encoder_count);
-
-      motor_rpm = ((float)delta_count * 60000.0f)
-                  / (1400.0f * (float)elapsed_time); /*1400.0f is temp value*/
-
-      prev_encoder_count = current_count;
-      prev_sample_time = current_time;
-  }
-
-
 
   /* USER CODE END 3 */
 }
