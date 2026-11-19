@@ -75,3 +75,33 @@ Once the hardware arrives, we will:
 **References:**
 - Adafruit N20 Motor: https://www.adafruit.com/product/4638
 - STM32 Timer Encoder Mode: STMicroelectronics STM32L4 reference documentation.
+
+
+## Hardware Verification Results
+
+The DRV8833 motor driver was replaced with a
+BJT-based motor driving circuit using TIP31C,
+2N3904, and a 1N4001 flyback diode.
+
+PWM was generated using TIM2 CH2 (PB3).
+Encoder signals were measured using TIM3
+(PA6 and PA7).
+
+The motor speed was measured over 5-second
+intervals at five PWM duty cycles.
+
+| PWM Duty | Trial 1 | Trial 2 | Trial 3 | Average RPM |
+|----------|---------|---------|---------|-------------|
+| 0%       | 1.9     | 2.0     | 2.1     | 2.0         |
+| 25%      | 14.2    | 14.7    | 15.9    | 14.9        |
+| 50%      | 86.8    | 88.0    | 90.1    | 88.3        |
+| 75%      | 130.7   | 131.9   | 133.4   | 132.0       |
+| 100%     | 165.9   | 167.4   | 168.0   | 167.1       |
+
+The measured motor speed increased with PWM
+duty cycle, confirming successful encoder
+feedback and open-loop speed control.
+
+A provisional CPR value of 700 was used.
+The absolute RPM accuracy has not yet been
+independently verified.
