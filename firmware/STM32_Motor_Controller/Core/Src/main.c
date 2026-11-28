@@ -20,6 +20,8 @@
 /* USER CODE BEGIN Includes */
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <ctype.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -41,13 +43,21 @@ TIM_HandleTypeDef htim3;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-volatile float motor_rpm = 0.0f;
-uint16_t prev_encoder_count = 0;
-uint32_t prev_sample_time = 0;
-
-
-/* Encoder RPM measurement */
-
+typedef enum { STOPPED, OPEN_LOOP, CLOSED_LOOP, SWEEP } Mode;
+static Mode mode = STOPPED;
+static float rpm, target, duty, integral;
+static uint16_t previous_count;
+static uint32_t sample_time, report_time, sweep_time, no_motion_ms;
+static unsigned sweep_index;
+static char command[48];
+static unsigned command_len;
+static int discard_line;
+/* Single producer (USART2 IRQ), single consumer (main loop). */
+#define RX_SIZE 256U
+static volatile uint8_t rx_buffer[RX_SIZE];
+static volatile uint16_t rx_head, rx_tail;
+static volatile uint8_t rx_fault;
+static const float sweep_values[] = {0,25,50,75,100};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -61,6 +71,128 @@ static void MX_TIM3_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static float clamp(float x, float lo, float hi)
+{
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+static void send(const char *s)
+{
+    HAL_UART_Transmit(&huart2, (uint8_t *)s, (uint16_t)strlen(s), 30);
+}
+static void set_pwm(float p)
+{
+    duty = clamp(p, 0, 100);
+    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2,
+        (uint32_t)(duty * 10.0f + 0.5f));
+}
+static void stop_motor(void)
+{
+    mode = STOPPED; target = 0; integral = 0; no_motion_ms = 0;
+    set_pwm(0);
+}
+static void status(void)
+{
+    char msg[128];
+    const char *names[] = {"STOPPED", "PWM", "PI", "SWEEP"};
+    unsigned r = (unsigned)(rpm * 10 + 0.5f);
+    unsigned d = (unsigned)(duty * 10 + 0.5f);
+    snprintf(msg, sizeof msg, "Mode: %s | Target: %u | RPM: %u.%u | PWM: %u.%u%%\r\n",
+        names[mode], (unsigned)target, r/10, r%10, d/10, d%10);
+    send(msg);
+}
+static void execute(char *s)
+{
+    for (char *p=s; *p; ++p) *p=(char)toupper((unsigned char)*p);
+    if (!strcmp(s,"STOP")) { stop_motor(); send("Motor stopped\r\n"); }
+    else if (!strcmp(s,"STATUS")) status();
+    else if (!strcmp(s,"HELP")) send("STOP | PWM 0..100 | RPM 50..140 | SWEEP | STATUS | HELP\r\n");
+    else if (!strcmp(s,"SWEEP")) {
+        stop_motor(); mode=SWEEP; sweep_index=0; sweep_time=HAL_GetTick();
+        send("Sweep started\r\n");
+    } else if (!strncmp(s,"PWM ",4) || !strncmp(s,"RPM ",4)) {
+        char *end; long v=strtol(s+4,&end,10);
+        int closed = s[0]=='R';
+        if (end==s+4 || *end || v<0 || v> (closed?140:100) || (closed && v<50)) {
+            send("Invalid setpoint\r\n"); return;
+        }
+        if (closed && mode == CLOSED_LOOP) {
+            /* Keep the integral and output; next control sample applies new target. */
+            target=(float)v;
+        } else {
+            stop_motor();
+            if (closed) { target=(float)v; mode=CLOSED_LOOP; }
+            else if (v) { mode=OPEN_LOOP; set_pwm((float)v); }
+        }
+        status();
+    } else send("Unknown command; type HELP\r\n");
+}
+/* Dedicated RX interrupt; TX remains blocking HAL UART transmit.
+ * Do not define a second USART2_IRQHandler in stm32l4xx_it.c. */
+void USART2_IRQHandler(void)
+{
+    uint32_t flags = USART2->ISR;
+    if (flags & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE | USART_ISR_PE)) {
+        USART2->ICR = USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NCF | USART_ICR_PECF;
+        rx_fault = 1;
+    }
+    if (flags & UART_FLAG_RXNE) {
+        uint8_t c = (uint8_t)USART2->RDR;
+        uint16_t next = (uint16_t)((rx_head + 1U) % RX_SIZE);
+        if (next == rx_tail) rx_fault = 1;
+        else if (!rx_fault) { rx_buffer[rx_head] = c; rx_head = next; }
+    }
+}
+static void poll_uart(void)
+{
+    uint8_t c;
+    if (rx_fault) {
+        __disable_irq();
+        rx_tail = rx_head;
+        rx_fault = 0;
+        __enable_irq();
+        stop_motor(); command_len=0; discard_line=1;
+        send("UART receive fault: motor stopped; press Enter to resync\r\n");
+    }
+    /* Bounded polling keeps control updates responsive. */
+    for (unsigned i=0;i<32;i++) {
+        if (rx_fault || rx_tail == rx_head) break;
+        c = rx_buffer[rx_tail];
+        rx_tail = (uint16_t)((rx_tail + 1U) % RX_SIZE);
+        if (c==27) { stop_motor(); command_len=0; discard_line=0; send("Motor stopped\r\n"); }
+        else if (c=='\r' || c=='\n') {
+            if (!discard_line && command_len) { command[command_len]=0; execute(command); }
+            command_len=0; discard_line=0;
+        } else if (!discard_line && (c==8 || c==127)) { if(command_len) --command_len; }
+        else if (!discard_line && c>=32 && c<=126) {
+            if (command_len<sizeof(command)-1) command[command_len++]=(char)c;
+            else { discard_line=1; send("Command too long\r\n"); }
+        }
+    }
+}
+static void update_control(uint32_t now)
+{
+    uint32_t elapsed=now-sample_time;
+    if (elapsed<100) return;
+    uint16_t count=(uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
+    int16_t delta=(int16_t)(uint16_t)(count-previous_count);
+    previous_count=count; sample_time=now;
+    if (elapsed>500) { stop_motor(); rpm=0; send("Timing fault: stopped\r\n"); return; }
+    rpm=(float)(delta<0?-(int32_t)delta:delta)*60000.0f/(700.0f*(float)elapsed);
+    if (duty>=45 && delta==0) no_motion_ms+=elapsed; else no_motion_ms=0;
+    if (no_motion_ms>=1500) { stop_motor(); send("No encoder motion: stopped\r\n"); return; }
+    if (mode==CLOSED_LOOP) {
+        float error=target-rpm;
+        float proposed=integral+0.8f*error*((float)elapsed/1000.0f);
+        float raw=0.4f*error+proposed;
+        if ((raw>=0 && raw<=100) || (raw>100 && error<0) || (raw<0 && error>0))
+            integral=clamp(proposed,0,100);
+        set_pwm(0.4f*error+integral);
+    } else if (mode==SWEEP && now-sweep_time>=5000) {
+        sweep_time=now; ++sweep_index;
+        if (sweep_index>=5) { stop_motor(); send("Sweep complete\r\n"); }
+        else set_pwm(sweep_values[sweep_index]);
+    }
+}
 /* USER CODE END 0 */
 
 /**
@@ -93,131 +225,32 @@ int main(void)
   MX_USART2_UART_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
-  if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  const char startup_msg[] = "\r\nSTM32 Motor Controller Initialized\r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t *)startup_msg,
-                    sizeof(startup_msg) - 1U, HAL_MAX_DELAY);
-
-
-  if (HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL) != HAL_OK)
-  {
-      Error_Handler();
-  }
-
-
-  /* USER CODE END 2 */
+  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, 0);
+  if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2) != HAL_OK) Error_Handler();
+  if (HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL) != HAL_OK) Error_Handler();
+  stop_motor();
+  previous_count=(uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
+  sample_time=report_time=HAL_GetTick();
+  HAL_NVIC_SetPriority(USART2_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(USART2_IRQn);
+  __HAL_UART_ENABLE_IT(&huart2, UART_IT_RXNE);
+  send("\r\nSTM32 PI Controller Initialized; motor stopped\r\nType HELP\r\n");
+/* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-
   while (1)
   {
-      /* USER CODE END WHILE */
-
-	  /* USER CODE BEGIN 3 */
-
-	  static const uint32_t pwm_values[] =
-	      {0U, 250U, 500U, 750U, 1000U};
-
-	  static const char * const messages[] = {
-	      "PWM: 0%\r\n",
-	      "PWM: 25%\r\n",
-	      "PWM: 50%\r\n",
-	      "PWM: 75%\r\n",
-	      "PWM: 100%\r\n"
-	  };
-
-	  for (uint32_t i = 0U; i < 5U; ++i)
-	  {
-	      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, pwm_values[i]);
-
-	      const char *message = messages[i];
-
-	      HAL_UART_Transmit(&huart2,
-	          (const uint8_t *)message,
-	          (uint16_t)strlen(message),
-	          HAL_MAX_DELAY);
-
-	      uint32_t pwm_start = HAL_GetTick();
-
-	      prev_sample_time = pwm_start;
-	      prev_encoder_count =
-	          (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-
-	      int32_t total_delta = 0;
-
-	      // Accumulate encoder counts every 100 ms
-	      while (HAL_GetTick() - pwm_start < 5000U)
-	      {
-	          uint32_t current_time = HAL_GetTick();
-
-	          if (current_time - prev_sample_time >= 100U)
-	          {
-	              uint16_t current_count =
-	                  (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-
-	              int16_t step_delta =
-	                  (int16_t)(uint16_t)
-	                  (current_count - prev_encoder_count);
-
-	              total_delta += step_delta;
-
-	              prev_encoder_count = current_count;
-	              prev_sample_time = current_time;
-	          }
-
-	          HAL_Delay(1U);
-	      }
-
-	      // Include remaining encoder counts
-	      uint16_t current_count =
-	          (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-
-	      int16_t final_delta =
-	          (int16_t)(uint16_t)
-	          (current_count - prev_encoder_count);
-
-	      total_delta += final_delta;
-
-	      // Calculate average RPM over 5 seconds
-	      uint32_t elapsed_time = HAL_GetTick() - pwm_start;
-
-	      int32_t abs_delta =
-	          (total_delta >= 0) ? total_delta : -total_delta;
-
-	      if (elapsed_time > 0U)
-	      {
-	          motor_rpm =
-	              ((float)abs_delta * 60000.0f) /
-	              (700.0f * (float)elapsed_time);
-	      }
-
-	      // Print RPM with one decimal place
-	      int rpm10 = (int)(motor_rpm * 10.0f + 0.5f);
-
-	      char msg[100];
-
-	      int len = snprintf(msg, sizeof(msg),
-	          "Count: %u, Delta(5s): %ld, RPM: %d.%d\r\n",
-	          (unsigned int)current_count,
-	          (long)total_delta,
-	          rpm10 / 10,
-	          rpm10 % 10);
-
-	      if (len > 0 && len < (int)sizeof(msg))
-	      {
-	          HAL_UART_Transmit(&huart2,
-	              (uint8_t *)msg, (uint16_t)len, 100);
-	      }
-	  }
-
-	  /* USER CODE END 3 */
-
+    /* USER CODE END WHILE */
+    /* USER CODE BEGIN 3 */
+    poll_uart();
+    uint32_t now=HAL_GetTick();
+    update_control(now);
+    if (mode != STOPPED && command_len == 0 && !discard_line && rx_head == rx_tail && now-report_time>=2000) {
+        report_time=now;
+        status();
+    }
   }
-
   /* USER CODE END 3 */
 }
 
@@ -445,6 +478,7 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  if (htim2.Instance == TIM2) __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, 0);
   __disable_irq();
   while (1)
   {
